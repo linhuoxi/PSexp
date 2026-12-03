@@ -20,13 +20,23 @@ function Resolve-GhExe {
     throw 'GitHub CLI (gh) not found. Install it with: winget install --id GitHub.cli -e'
 }
 
+function Invoke-GhQuiet([string[]]$GhArgs) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $gh @GhArgs 2>&1 | Out-Null
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
 $gh = Resolve-GhExe
 Write-Host '========================================='
 Write-Host ' PSexp GitHub Release CLI Publisher'
 Write-Host '========================================='
 
-& $gh auth status 2>&1 | Out-Null
-if ($LASTEXITCODE -ne 0) {
+if ((Invoke-GhQuiet @('auth', 'status')) -ne 0) {
     Write-Host '[auth] GitHub CLI is not logged in yet. Starting interactive login...'
     & $gh auth login -h github.com -p https -w
     if ($LASTEXITCODE -ne 0) { throw 'gh auth login failed.' }
@@ -115,8 +125,7 @@ $notesTmp = Join-Path $env:TEMP ("psexp-release-notes-$tag.md")
 
 try {
     Write-Host "[3/3] Publishing GitHub Release $tag with PSexp.exe (sha256=$sha256)..."
-    & $gh release view $tag 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) {
+    if ((Invoke-GhQuiet @('release', 'view', $tag)) -eq 0) {
         Write-Host "[release] Release $tag already exists; updating notes and asset..."
         & $gh release edit $tag --title $title --notes-file $notesTmp
         if ($LASTEXITCODE -ne 0) { throw "gh release edit $tag failed." }
