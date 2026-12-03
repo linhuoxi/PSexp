@@ -1,35 +1,31 @@
 #target photoshop
-// 快速导出当前文档
+// 快速导出当前文档（ExtendScript 兼容版，对齐 quick_export.psjs）
+// 明确同步保存整张画布副本，不使用会拆画板或提前返回的后台 Export As。
 // 占位符: {{EXPORT_PATH}} {{FORMAT}} {{QUALITY}}
 function quickExport() {
     var exportPath = '{{EXPORT_PATH}}';
-    var format = '{{FORMAT}}';
+    var format = '{{FORMAT}}'.toLowerCase();
     var quality = {{QUALITY}};
     try {
         if (app.documents.length === 0) {
-            $.writeln('PSX_LOG|error|no open document');
-            return '{"success":false,"error":"no document"}';
+            return '{"success":false,"error":"没有打开的文档"}';
         }
-        var d = new ActionDescriptor();
-        var r = new ActionReference();
-        r.putEnumerated(stringIDToTypeID('layer'), stringIDToTypeID('ordinal'), stringIDToTypeID('targetEnum'));
-        d.putReference(stringIDToTypeID('null'), r);
-        d.putString(stringIDToTypeID('fileType'), format.toLowerCase());
-        d.putInteger(stringIDToTypeID('quality'), quality);
-        d.putInteger(stringIDToTypeID('metadata'), 0);
-        d.putString(stringIDToTypeID('destFolder'), exportPath);
-        d.putBoolean(stringIDToTypeID('sRGB'), true);
-        d.putBoolean(stringIDToTypeID('openWindow'), false);
-        executeAction(stringIDToTypeID('exportDocumentAsFileTypePressed'), d, DialogModes.NO);
-        $.writeln('PSX_LOG|info|quick export done: ' + format + ' -> ' + exportPath);
-        return '{"success":true}';
+        var doc = app.activeDocument;
+        var sourceDocument = psxGetExportSource(doc);
+        var stem = psxSafeName(doc.name.replace(/\.[^\.]+$/, ''), 'export');
+        var fileName = stem + '.' + format;
+        var outFile = new File(exportPath + fileName);
+        if (outFile.exists && !outFile.remove()) {
+            throw new Error('无法覆盖临时导出文件: ' + outFile.fsName);
+        }
+        psxSaveCopy(doc, outFile, format, quality);
+        if (!outFile.exists) {
+            throw new Error('Photoshop 未生成目标图片');
+        }
+        return '{"success":true,"count":1,"files":' + psxJsonStringArray([fileName]) +
+            ',"sourceDocument":' + psxSerializeSourceDoc(sourceDocument) + '}';
     } catch (e) {
-        $.writeln('PSX_LOG|error|quickExport: ' + e);
-        return '{"success":false,"error":' + jsonStr(String(e)) + '}';
-    }
-    function jsonStr(s) {
-        s = String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-        return '"' + s + '"';
+        return '{"success":false,"count":0,"error":' + psxJsonStr(String(e)) + '}';
     }
 }
 __psx_result = quickExport();

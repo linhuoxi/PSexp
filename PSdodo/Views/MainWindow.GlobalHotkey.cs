@@ -196,6 +196,7 @@ public partial class MainWindow
             StopSummonHotkeyCapture();
             return;
         }
+        StopExportShortcutCapture();
         model.IsSummonHotkeyCapturing = true;
         ApplySummonHotkeyRegistration();
         if (sender is Button button) button.Focus();

@@ -22,22 +22,32 @@ public static class ScriptLibrary
     /// <summary>读取脚本原文（未注入参数）</summary>
     public static string GetScript(string logicalName) => _cache.GetOrAdd(logicalName, LoadScript);
 
+    /// <summary>强制读取 ExtendScript（.jsx）原文，供不支持 UXP 的旧版 Photoshop 使用</summary>
+    public static string GetExtendScript(string logicalName)
+        => _cache.GetOrAdd("jsx:" + logicalName, _ => LoadScriptWithExtensions(logicalName, new[] { ".jsx" }, isExtendScript: true));
+
     private static string LoadScript(string logicalName)
+        => LoadScriptWithExtensions(logicalName, _extensions, isExtendScript: false);
+
+    private static string LoadScriptWithExtensions(string logicalName, string[] extensions, bool isExtendScript)
     {
         // 先按扩展名逐个尝试精确匹配
-        foreach (var ext in _extensions)
+        foreach (var ext in extensions)
         {
             var resName = ResourcePrefix + logicalName.Replace('/', '.') + ext;
             var stream = _asm.GetManifestResourceStream(resName);
             if (stream is not null)
             {
                 using var reader = new StreamReader(stream);
-                return ComposeHelpers(logicalName, reader.ReadToEnd());
+                var raw = reader.ReadToEnd();
+                return ext == ".jsx" || isExtendScript
+                    ? ComposeExtendScriptHelpers(logicalName, raw)
+                    : ComposeHelpers(logicalName, raw);
             }
         }
 
         // 兜底：枚举所有资源名，按后缀匹配
-        foreach (var ext in _extensions)
+        foreach (var ext in extensions)
         {
             var suffix = "." + logicalName.Replace('/', '.') + ext;
             var all = _asm.GetManifestResourceNames();
@@ -48,13 +58,24 @@ public static class ScriptLibrary
                 if (stream is not null)
                 {
                     using var reader = new StreamReader(stream);
-                    return ComposeHelpers(logicalName, reader.ReadToEnd());
+                    var raw = reader.ReadToEnd();
+                    return ext == ".jsx" || isExtendScript
+                        ? ComposeExtendScriptHelpers(logicalName, raw)
+                        : ComposeHelpers(logicalName, raw);
                 }
             }
         }
 
         throw new InvalidOperationException(
             $"找不到嵌入脚本资源: {logicalName}。可用资源: {string.Join(", ", _asm.GetManifestResourceNames())}");
+    }
+
+    private static string ComposeExtendScriptHelpers(string logicalName, string script)
+    {
+        if (logicalName is ScriptNames.ExportQuick or ScriptNames.ExportAllArtboards
+            or ScriptNames.ExportSelectedArtboards or ScriptNames.ExportLayers or "export/slices")
+            return GetExtendScript("export/extendscript_helpers") + "\n" + script;
+        return script;
     }
 
     private static string ComposeHelpers(string logicalName, string script)

@@ -1285,6 +1285,211 @@ try
         Equal("导出未完成", ExportNoticeWindow.EndedTitle(false));
         Equal("已停止", ExportNoticeWindow.EndedTitle(true));
     });
+
+    Run("GitHub Releases update manifest parser validates assets and trusted hosts", () =>
+    {
+        var json = """
+        {
+          "tag_name": "v3.0.16",
+          "name": "PSexp v3.0.16 (requires .NET 10)",
+          "body": "优化更新渠道",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "PSexp.exe",
+              "size": 32206759,
+              "digest": "sha256:ccdb9d53578bdbd786aba001a5f73a43fdfd3350f0f0b2b2f2b7780c8c0f0959",
+              "browser_download_url": "https://github.com/linhuoxi/PSexp/releases/download/v3.0.16/PSexp.exe"
+            }
+          ]
+        }
+        """;
+        var manifest = UpdateService.ParseGitHubRelease(System.Text.Encoding.UTF8.GetBytes(json));
+        Equal("3.0.16", manifest.Version);
+        Equal("CCDB9D53578BDBD786ABA001A5F73A43FDFD3350F0F0B2B2F2B7780C8C0F0959", manifest.Sha256);
+        Equal(32206759L, manifest.Size);
+        Equal("优化更新渠道", manifest.Changelog);
+        Equal(true, manifest.RequiresDotNet);
+        Equal(true, UpdateService.IsTrustedGitHubUri(new Uri("https://objects.githubusercontent.com/github-production-release-asset/123")));
+        Equal(false, UpdateService.IsTrustedGitHubUri(new Uri("https://evil.example.com/PSexp.exe")));
+    });
+
+    Run("Legacy Photoshop version detection routes <23.5 to ExtendScript without touching >=23.5 UXP", () =>
+    {
+        Equal(true, ExportService.IsLegacyPhotoshopVersion("22.5.9"));
+        Equal(true, ExportService.IsLegacyPhotoshopVersion("21.2.4"));
+        Equal(true, ExportService.IsLegacyPhotoshopVersion("23.4.2"));
+        Equal(false, ExportService.IsLegacyPhotoshopVersion("23.5.0"));
+        Equal(false, ExportService.IsLegacyPhotoshopVersion("25.0.0"));
+        Equal(false, ExportService.IsLegacyPhotoshopVersion(""));
+
+        var jsxCommonArgs = new Dictionary<string, string>
+        {
+            ["EXPORT_PATH"] = "C:\\\\Exports\\\\",
+            ["FORMAT"] = "png",
+            ["QUALITY"] = "80",
+            ["RENAME"] = "true",
+            ["IMAGE_NAME"] = "demo",
+            ["WITH_DOC_NAME"] = "true",
+            ["FILE_NAME"] = "slice_prefix",
+            ["RECURSIVE"] = "true",
+            ["SELECTED_ONLY"] = "true"
+        };
+        foreach (var scriptName in new[] { ScriptNames.ExportQuick, ScriptNames.ExportAllArtboards,
+                     ScriptNames.ExportSelectedArtboards, ScriptNames.ExportLayers, "export/slices" })
+        {
+            var raw = ScriptLibrary.GetExtendScript(scriptName);
+            True(!raw.Contains("const "), $"{scriptName}.jsx must remain ES3 (no const)");
+            True(!raw.Contains("let "), $"{scriptName}.jsx must remain ES3 (no let)");
+            True(!raw.Contains("=>"), $"{scriptName}.jsx must remain ES3 (no arrow functions)");
+            True(!raw.Contains("JSON.stringify"), $"{scriptName}.jsx must remain ES3 (no JSON.stringify)");
+            True(!raw.Contains("[\\\\/"), $"{scriptName}.jsx must not put unescaped / inside ExtendScript regex class");
+            True(!raw.Contains("alert("), $"{scriptName}.jsx must avoid dialogs");
+            True(raw.Contains("psxSafeName"), $"{scriptName}.jsx must include ES3 helpers");
+            True(raw.Contains("sourceDocument"), $"{scriptName}.jsx must return sourceDocument");
+            var injected = ScriptParameterInjector.Inject(raw, jsxCommonArgs);
+            Equal(0, ScriptLibrary.ExtractPlaceholders(injected).Count);
+        }
+        True(ScriptLibrary.GetExtendScript(ScriptNames.ExportQuick).Contains("psxSaveCopy"));
+        True(ScriptLibrary.GetExtendScript(ScriptNames.ExportAllArtboards).Contains("psxCheckNativeNames"));
+        True(ScriptLibrary.GetExtendScript(ScriptNames.ExportSelectedArtboards).Contains("psxGetSelectedLayerIds"));
+        True(ScriptLibrary.GetExtendScript(ScriptNames.ExportLayers).Contains("TrimType.TRANSPARENT"));
+        True(ScriptLibrary.GetExtendScript("export/slices").Contains("userGenerated"));
+    });
+
+    await RunAsync("Photoshop 2021 COM fallback completes quick, artboard, layer overwrite, and slice exports", async () =>
+    {
+        var outRoot = Path.Combine(tempRoot, "ps2021-com");
+        var quickDir = Path.Combine(outRoot, "quick");
+        var artboardDir = Path.Combine(outRoot, "artboards");
+        var layerDir = Path.Combine(outRoot, "layers");
+        var sliceDir = Path.Combine(outRoot, "slices");
+        Directory.CreateDirectory(quickDir);
+        Directory.CreateDirectory(artboardDir);
+        Directory.CreateDirectory(layerDir);
+        Directory.CreateDirectory(sliceDir);
+        byte[] validPng = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==");
+
+        // 预先写入同名文件，验证图层覆盖模式下仍能准确计入输出
+        var existingLayerFile = Path.Combine(layerDir, "图层1.png");
+        File.WriteAllBytes(existingLayerFile, validPng);
+
+        var bridge = new FakeComBridge((script, ct) =>
+        {
+            if (script.Contains("app.version"))
+                return Task.FromResult(new PsBridgeResult { Success = true, ReturnValue = "22.5.9" });
+
+            var match = System.Text.RegularExpressions.Regex.Match(script, @"var exportPath = '([^']+)';");
+            var targetDir = match.Groups[1].Value.Replace(@"\\", @"\");
+            Directory.CreateDirectory(targetDir);
+
+            if (script.Contains("function quickExport()"))
+            {
+                File.WriteAllBytes(Path.Combine(targetDir, "doc.png"), validPng);
+                return Task.FromResult(new PsBridgeResult
+                {
+                    Success = true,
+                    ReturnValue = """{"success":true,"count":1,"files":["doc.png"],"sourceDocument":{"id":10,"path":"C:\\a.psd"}}"""
+                });
+            }
+            if (script.Contains("function exportAllArtboards()"))
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(80);
+                    File.WriteAllBytes(Path.Combine(targetDir, "ab1.png"), validPng);
+                    await Task.Delay(80);
+                    File.WriteAllBytes(Path.Combine(targetDir, "ab2.png"), validPng);
+                });
+                return Task.FromResult(new PsBridgeResult
+                {
+                    Success = true,
+                    ReturnValue = """{"success":true,"backgroundExport":true,"expectedFileCount":2,"sourceDocument":{"id":10,"path":"C:\\a.psd"}}"""
+                });
+            }
+            if (script.Contains("function exportLayers()"))
+            {
+                File.WriteAllBytes(Path.Combine(targetDir, "图层1.png"), validPng);
+                return Task.FromResult(new PsBridgeResult
+                {
+                    Success = true,
+                    ReturnValue = """{"success":true,"count":1,"files":["图层1.png"],"warning":"已跳过 1 个独立导出项","sourceDocument":{"id":10,"path":"C:\\a.psd"}}"""
+                });
+            }
+            if (script.Contains("function exportSlices()"))
+            {
+                File.WriteAllBytes(Path.Combine(targetDir, "pre_01.png"), validPng);
+                File.WriteAllBytes(Path.Combine(targetDir, "pre_02.png"), validPng);
+                return Task.FromResult(new PsBridgeResult
+                {
+                    Success = true,
+                    ReturnValue = """{"success":true,"count":2,"files":["pre_01.png","pre_02.png"],"sourceDocument":{"id":10,"path":"C:\\a.psd"}}"""
+                });
+            }
+            throw new InvalidOperationException("Unexpected COM script");
+        });
+
+        var svc = new ExportService(new UxpScriptBridge(), new PsExporter.Core.Logging.FileLogger(Path.Combine(outRoot, "log.txt")), bridge);
+
+        var rQuick = await svc.QuickExportAsync(new ExportSettings { ExportPath = quickDir, Format = ExportFormat.Png, ImageName = "自定义名" });
+        True(rQuick.Success);
+        Equal(1, rQuick.ExportedCount);
+        True(File.Exists(Path.Combine(quickDir, "自定义名.png")));
+
+        var rAb = await svc.ExportAllArtboardsAsync(new ExportSettings { ExportPath = artboardDir, Format = ExportFormat.Png, ExportPathOption = ExportPathOption.ImageOnly });
+        True(rAb.Success);
+        Equal(2, rAb.ExportedCount);
+
+        var rLayer = await svc.ExportLayersAsync(new ExportSettings { ExportPath = layerDir, Format = ExportFormat.Png, AutoRename = false, LayerExportRecursive = true, LayerExportSelectedOnly = true });
+        True(rLayer.Success);
+        Equal(1, rLayer.ExportedCount);
+        True(rLayer.ReturnValue.Contains("已跳过 1 个独立导出项"));
+
+        var rSlice = await svc.ExportSlicesAsync(new ExportSettings { ExportPath = sliceDir, Format = ExportFormat.Png, FileName = "pre" });
+        True(rSlice.Success);
+        Equal(2, rSlice.ExportedCount);
+    });
+
+    Run("ExportShortcut supports 1-key, 2-key, and 3-key shortcuts and defaults to empty", () =>
+    {
+        Equal("", new AppSettings().ExportShortcut);
+        Equal("", ExportShortcut.Normalize(""));
+        Equal("", ExportShortcut.Normalize("   "));
+
+        // 单键
+        True(ExportShortcut.TryFormat(Avalonia.Input.Key.E, Avalonia.Input.KeyModifiers.None, out var oneLetter));
+        Equal("E", oneLetter);
+        True(ExportShortcut.Matches(oneLetter, Avalonia.Input.Key.E, Avalonia.Input.KeyModifiers.None));
+        True(!ExportShortcut.Matches(oneLetter, Avalonia.Input.Key.E, Avalonia.Input.KeyModifiers.Control));
+
+        True(ExportShortcut.TryFormat(Avalonia.Input.Key.Space, Avalonia.Input.KeyModifiers.None, out var oneSpace));
+        Equal("Space", oneSpace);
+        True(ExportShortcut.TryFormat(Avalonia.Input.Key.F5, Avalonia.Input.KeyModifiers.None, out var oneFn));
+        Equal("F5", oneFn);
+
+        // 双键
+        True(ExportShortcut.TryFormat(Avalonia.Input.Key.E, Avalonia.Input.KeyModifiers.Control, out var twoKey));
+        Equal("Ctrl+E", twoKey);
+        Equal("Ctrl+E", ExportShortcut.Normalize("control + e"));
+        True(ExportShortcut.Matches("Ctrl+E", Avalonia.Input.Key.E, Avalonia.Input.KeyModifiers.Control));
+
+        // 三键
+        True(ExportShortcut.TryFormat(Avalonia.Input.Key.S, Avalonia.Input.KeyModifiers.Control | Avalonia.Input.KeyModifiers.Shift, out var threeKey));
+        Equal("Ctrl+Shift+S", threeKey);
+        Equal("Ctrl+Shift+S", ExportShortcut.Normalize("shift+ctrl+s"));
+        True(ExportShortcut.Matches(threeKey, Avalonia.Input.Key.S, Avalonia.Input.KeyModifiers.Control | Avalonia.Input.KeyModifiers.Shift));
+
+        // 四键、裸回车、裸退格、Win 组合、纯修饰键一律拒绝
+        True(!ExportShortcut.TryFormat(Avalonia.Input.Key.E, Avalonia.Input.KeyModifiers.Control | Avalonia.Input.KeyModifiers.Alt | Avalonia.Input.KeyModifiers.Shift, out _));
+        True(!ExportShortcut.TryFormat(Avalonia.Input.Key.Enter, Avalonia.Input.KeyModifiers.None, out _));
+        True(ExportShortcut.TryFormat(Avalonia.Input.Key.Enter, Avalonia.Input.KeyModifiers.Control, out var ctrlEnter));
+        Equal("Ctrl+Enter", ctrlEnter);
+        True(!ExportShortcut.TryFormat(Avalonia.Input.Key.Back, Avalonia.Input.KeyModifiers.None, out _));
+        True(!ExportShortcut.TryFormat(Avalonia.Input.Key.E, Avalonia.Input.KeyModifiers.Meta, out _));
+        True(!ExportShortcut.TryFormat(Avalonia.Input.Key.LeftCtrl, Avalonia.Input.KeyModifiers.Control, out _));
+        Equal("", ExportShortcut.Normalize("Ctrl+Alt+Shift+E"));
+    });
 }
 finally
 {
@@ -1382,4 +1587,13 @@ static void Equal<T>(T expected, T actual)
 {
     if (!EqualityComparer<T>.Default.Equals(expected, actual))
         throw new InvalidOperationException($"Expected '{expected}', got '{actual}'.");
+}
+
+sealed class FakeComBridge(Func<string, CancellationToken, Task<PsBridgeResult>> handler) : IPsBridge
+{
+    public bool IsAvailable => true;
+    public PsBridgeResult Execute(string script, string? tempFileName = null)
+        => handler(script, CancellationToken.None).GetAwaiter().GetResult();
+    public Task<PsBridgeResult> ExecuteAsync(string script, string? tempFileName = null, CancellationToken ct = default)
+        => handler(script, ct);
 }

@@ -1228,6 +1228,39 @@
                                         </StackPanel>
                                     </controls:ContinuousBorder>
                                 </StackPanel>
+                                <StackPanel Spacing="{StaticResource Space.Sm}" IsVisible="{Binding ShowExportShortcutCard}">
+                                    <TextBlock Classes="settings-group-label" Text="导出按键"/>
+                                    <controls:ContinuousBorder Classes="settings-section">
+                                        <Grid Classes="settings-row" ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                                <TextBlock Text="导出快捷键" Classes="setting-label"
+                                                           ToolTip.Tip="在主界面按此快捷键直接导出，与回车键共存。支持单键、双键或三键（Ctrl / Alt / Shift 组合）。"/>
+                                                <TextBlock Text="与回车键共存，支持单键、双键或三键" Classes="settings-caption"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                                <Button Classes="secondary settings-directory-action" Content="{Binding ExportShortcutDisplay}"
+                                                        MinWidth="0" Padding="{StaticResource Padding.Secondary}" FontSize="{StaticResource FontSize.Caption}"
+                                                        Click="OnExportShortcutClick" LostFocus="OnExportShortcutLostFocus"
+                                                        ToolTip.Tip="点击后按下单键、双键或三键快捷键；退格清空；Esc 或再次点击取消。"
+                                                        AutomationProperties.Name="导出快捷键"/>
+                                                <Button Classes="secondary" Width="32" Height="{StaticResource Control.StandardHeight}"
+                                                        MinWidth="0" Padding="0"
+                                                        Background="{DynamicResource Brush.SettingsTrack}"
+                                                        BorderBrush="{DynamicResource Brush.SettingsBorder}"
+                                                        IsVisible="{Binding HasExportShortcut}"
+                                                        Command="{Binding ClearExportShortcutCommand}"
+                                                        AutomationProperties.Name="清空导出快捷键"
+                                                        ToolTip.Tip="清空后仅保留回车键导出">
+                                                    <Canvas Width="16" Height="16">
+                                                        <Path Data="M2.5 2.5L13.5 13.5 M13.5 2.5L2.5 13.5"
+                                                              Stroke="{DynamicResource Brush.TextSecondary}" StrokeThickness="1.4"
+                                                              StrokeLineCap="Round" StrokeJoin="Round"/>
+                                                    </Canvas>
+                                                </Button>
+                                            </StackPanel>
+                                        </Grid>
+                                    </controls:ContinuousBorder>
+                                </StackPanel>
                                 <StackPanel Spacing="{StaticResource Space.Sm}" IsVisible="{Binding ShowTempDestinationCard}">
                                     <TextBlock Classes="settings-group-label" Text="导出位置"/>
                                     <controls:ContinuousBorder Classes="settings-section">

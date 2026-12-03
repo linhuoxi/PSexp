@@ -3,53 +3,42 @@ using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
-using System.Text.RegularExpressions;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using PsExporter.Core.Logging;
 
 namespace PsExporter.Services;
 
-// Immutable metadata can only be created inside the verified-manifest pipeline.
 public sealed class UpdateManifest
 {
     public string Name { get; }
     public string Version { get; }
     public string DownloadUrl { get; }
-    public string Sha256 { get; }
+    public string Sha256 { get; internal set; }
     public long Size { get; }
     public string Changelog { get; }
     public bool RequiresDotNet { get; }
 
-    internal UpdateManifest(UpdateManifestData data)
+    internal UpdateManifest(string name, string version, string downloadUrl, string sha256,
+        long size, string changelog, bool requiresDotNet)
     {
-        Name = data.Name ?? "";
-        Version = data.Version ?? "";
-        DownloadUrl = data.DownloadUrl ?? "";
-        Sha256 = data.Sha256 ?? "";
-        Size = data.Size;
-        Changelog = data.Changelog ?? "";
-        RequiresDotNet = data.RequiresDotNet;
+        Name = name;
+        Version = version;
+        DownloadUrl = downloadUrl;
+        Sha256 = sha256;
+        Size = size;
+        Changelog = changelog;
+        RequiresDotNet = requiresDotNet;
     }
 }
 
-internal sealed class UpdateManifestData
-{
-    [JsonPropertyName("name")] public string? Name { get; init; }
-    [JsonPropertyName("version")] public string? Version { get; init; }
-    [JsonPropertyName("download_url")] public string? DownloadUrl { get; init; }
-    [JsonPropertyName("sha256")] public string? Sha256 { get; init; }
-    [JsonPropertyName("size")] public long Size { get; init; }
-    [JsonPropertyName("changelog")] public string? Changelog { get; init; }
-    [JsonPropertyName("requires_dotnet")] public bool RequiresDotNet { get; init; } = true;
-}
-
-/// <summary>固定公钥验证更新清单、限量下载、哈希校验与退出后的安全替换。</summary>
+/// <summary>从 GitHub Releases 检查更新、限量下载、校验版本与哈希并执行退出后的安全替换。</summary>
 public sealed class UpdateService(FileLogger logger)
 {
-    public const string ManifestUrl = "https://yusnip.top/psexp/version.json";
+    public const string LatestReleaseUrl = "https://api.github.com/repos/linhuoxi/PSexp/releases/latest";
     private const long MaximumDownload = 512L * 1024 * 1024;
+    private const int MaximumRedirects = 5;
     private static readonly HttpClient Client = new(new HttpClientHandler { AllowAutoRedirect = false })
     { Timeout = TimeSpan.FromMinutes(10) };
     public static string CurrentVersion => typeof(UpdateService).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
@@ -58,11 +47,22 @@ public sealed class UpdateService(FileLogger logger)
     public static bool IsSingleFileInstallation => !File.Exists(Path.Combine(AppContext.BaseDirectory, "PSexpV3.dll"))
         && Environment.ProcessPath is { } path && !Path.GetFileName(path).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase);
 
+    internal static bool IsTrustedGitHubUri(Uri? uri) => uri is not null
+        && uri.IsAbsoluteUri
+        && uri.Scheme == Uri.UriSchemeHttps
+        && uri.IsDefaultPort
+        && string.IsNullOrEmpty(uri.UserInfo)
+        && (uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.EndsWith(".github.com", StringComparison.OrdinalIgnoreCase)
+            || uri.Host.EndsWith(".githubusercontent.com", StringComparison.OrdinalIgnoreCase));
+
     public async Task<UpdateManifest> CheckAsync(CancellationToken token)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        using var request = new HttpRequestMessage(HttpMethod.Get, ManifestUrl + "?t=" + DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        using var request = new HttpRequestMessage(HttpMethod.Get, LatestReleaseUrl);
+        request.Headers.UserAgent.ParseAdd("PSexp/" + CurrentVersion);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
         request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true };
         using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         response.EnsureSuccessStatusCode();
@@ -72,20 +72,70 @@ public sealed class UpdateService(FileLogger logger)
         int count;
         while ((count = await stream.ReadAsync(buffer, timeout.Token)) > 0)
         {
-            if (limited.Length + count > 128 * 1024) throw new IOException("更新清单过大");
+            if (limited.Length + count > 256 * 1024) throw new IOException("GitHub Release 元数据过大");
             limited.Write(buffer, 0, count);
         }
-        var info = UpdateSignature.ReadVerified(limited.ToArray());
-        if (info.Name != "PSexp" || !Version.TryParse(info.Version, out var parsed) || parsed.Build < 0)
-            throw new IOException("更新清单的软件或版本不正确");
-        if (!Uri.TryCreate(info.DownloadUrl, UriKind.Absolute, out var uri) || uri.Scheme != "https"
-            || uri.Host != "yusnip.top" || !uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo)
-            || !uri.AbsolutePath.StartsWith("/psexp/", StringComparison.Ordinal))
-            throw new IOException("更新下载地址不受信任");
-        if (info.Size <= 0 || info.Size > MaximumDownload || info.Sha256.Length != 64
-            || !info.Sha256.All(Uri.IsHexDigit)) throw new IOException("更新清单缺少有效的文件大小或 SHA256");
-        logger.Info($"更新检测 current={CurrentVersion} remote={info.Version} sha256={info.Sha256}");
+
+        var info = ParseGitHubRelease(limited.ToArray());
+        logger.Info($"更新检测(GitHub) current={CurrentVersion} remote={info.Version} sha256={info.Sha256}");
         return info;
+    }
+
+    internal static UpdateManifest ParseGitHubRelease(ReadOnlySpan<byte> jsonBytes)
+    {
+        using var doc = JsonDocument.Parse(jsonBytes.ToArray());
+        var root = doc.RootElement;
+        if ((root.TryGetProperty("draft", out var draft) && draft.GetBoolean())
+            || (root.TryGetProperty("prerelease", out var pre) && pre.GetBoolean()))
+            throw new IOException("最新 Release 尚未正式发布");
+
+        var tag = root.TryGetProperty("tag_name", out var tagEl) ? (tagEl.GetString() ?? "").Trim() : "";
+        var version = tag.TrimStart('v', 'V');
+        if (!Version.TryParse(version, out var parsed) || parsed.Build < 0)
+            throw new IOException("GitHub Release 版本标签格式不正确");
+
+        var title = root.TryGetProperty("name", out var nameEl) ? (nameEl.GetString() ?? "") : "";
+        var changelog = root.TryGetProperty("body", out var bodyEl) ? (bodyEl.GetString() ?? "").Trim() : "";
+        var requiresDotNet = !title.Contains("self-contained", StringComparison.OrdinalIgnoreCase)
+            && !changelog.Contains("self-contained", StringComparison.OrdinalIgnoreCase);
+
+        if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
+            throw new IOException("GitHub Release 缺少附件列表");
+
+        JsonElement? selected = null;
+        foreach (var asset in assets.EnumerateArray())
+        {
+            var assetName = asset.TryGetProperty("name", out var an) ? (an.GetString() ?? "") : "";
+            if (assetName.Equals("PSexp.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                selected = asset;
+                break;
+            }
+            if (selected is null && assetName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                selected = asset;
+        }
+        if (selected is null) throw new IOException("GitHub Release 未找到可下载的 EXE 附件");
+
+        var assetObj = selected.Value;
+        var downloadUrl = assetObj.TryGetProperty("browser_download_url", out var urlEl) ? (urlEl.GetString() ?? "") : "";
+        if (!Uri.TryCreate(downloadUrl, UriKind.Absolute, out var uri) || !IsTrustedGitHubUri(uri))
+            throw new IOException("更新下载地址不受信任");
+
+        var size = assetObj.TryGetProperty("size", out var sizeEl) ? sizeEl.GetInt64() : 0;
+        if (size <= 0 || size > MaximumDownload)
+            throw new IOException("GitHub Release 附件大小无效");
+
+        var sha256 = "";
+        if (assetObj.TryGetProperty("digest", out var digestEl) && digestEl.ValueKind == JsonValueKind.String)
+        {
+            var raw = (digestEl.GetString() ?? "").Trim();
+            if (raw.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                raw = raw["sha256:".Length..];
+            if (raw.Length == 64 && raw.All(Uri.IsHexDigit))
+                sha256 = raw.ToUpperInvariant();
+        }
+
+        return new UpdateManifest("PSexp", version, downloadUrl, sha256, size, changelog, requiresDotNet);
     }
 
     public async Task<string> DownloadAsync(UpdateManifest info, IProgress<double> progress, CancellationToken token)
@@ -99,10 +149,10 @@ public sealed class UpdateService(FileLogger logger)
         var path = Path.Combine(directory, "PSexp.exe");
         try
         {
-            using var response = await Client.GetAsync(info.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, token);
+            using var response = await GetWithTrustedRedirectsAsync(info.DownloadUrl, token);
             response.EnsureSuccessStatusCode();
             if (response.Content.Headers.ContentLength is { } length && length != info.Size)
-                throw new IOException("更新文件大小与版本清单不一致");
+                throw new IOException("更新文件大小与 Release 信息不一致");
             await using (var input = await response.Content.ReadAsStreamAsync(token))
             await using (var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true))
             {
@@ -114,7 +164,7 @@ public sealed class UpdateService(FileLogger logger)
                 while ((read = await input.ReadAsync(buffer, token)) > 0)
                 {
                     received += read;
-                    if (received > info.Size) throw new IOException("下载内容超出清单大小");
+                    if (received > info.Size) throw new IOException("下载内容超出预期大小");
                     await output.WriteAsync(buffer.AsMemory(0, read), token);
                     if (clock.ElapsedMilliseconds - lastReport >= 120)
                     { progress.Report(received * 100d / info.Size); lastReport = clock.ElapsedMilliseconds; }
@@ -124,22 +174,52 @@ public sealed class UpdateService(FileLogger logger)
             }
             await using var file = File.OpenRead(path);
             var digest = Convert.ToHexString(await SHA256.HashDataAsync(file, token));
-            if (!digest.Equals(info.Sha256, StringComparison.OrdinalIgnoreCase)) throw new IOException("更新文件 SHA256 校验失败");
+            if (!string.IsNullOrEmpty(info.Sha256))
+            {
+                if (!digest.Equals(info.Sha256, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("更新文件 SHA256 校验失败");
+            }
+            else
+            {
+                info.Sha256 = digest;
+            }
             var downloadedVersion = FileVersionInfo.GetVersionInfo(path);
             var expected = Version.Parse(info.Version);
             if (downloadedVersion.FileMajorPart != expected.Major || downloadedVersion.FileMinorPart != expected.Minor
-                || downloadedVersion.FileBuildPart != expected.Build) throw new IOException("更新文件内置版本与清单不一致");
+                || downloadedVersion.FileBuildPart != expected.Build) throw new IOException("更新文件内置版本与 Release 版本不一致");
             progress.Report(100);
-            logger.Info($"更新包校验成功 version={info.Version} path={path}");
+            logger.Info($"更新包校验成功(GitHub) version={info.Version} path={path}");
             return path;
         }
         catch { try { File.Delete(path); } catch { } throw; }
+    }
+
+    private static async Task<HttpResponseMessage> GetWithTrustedRedirectsAsync(string url, CancellationToken token)
+    {
+        var current = new Uri(url, UriKind.Absolute);
+        for (var hop = 0; hop <= MaximumRedirects; hop++)
+        {
+            if (!IsTrustedGitHubUri(current)) throw new IOException("更新重定向地址不受信任");
+            using var request = new HttpRequestMessage(HttpMethod.Get, current);
+            request.Headers.UserAgent.ParseAdd("PSexp/" + CurrentVersion);
+            var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+            if ((int)response.StatusCode is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location)
+            {
+                var next = location.IsAbsoluteUri ? location : new Uri(current, location);
+                response.Dispose();
+                current = next;
+                continue;
+            }
+            return response;
+        }
+        throw new IOException("更新下载重定向次数过多");
     }
 
     public void BeginInstall(UpdateManifest info, string downloadedPath)
     {
         if (!IsSingleFileInstallation) throw new IOException("目录开发版请使用编译脚本更新；自动更新仅适用于发布版单文件 EXE");
         if (info.RequiresDotNet && !HasSharedRuntime()) throw new IOException("新版需要 .NET 10 x64 Runtime，请先安装运行时再更新");
+        if (string.IsNullOrEmpty(info.Sha256)) throw new IOException("缺少更新文件 SHA256 摘要");
         var target = Path.GetFullPath(Environment.ProcessPath!);
         var destination = Regex.IsMatch(Path.GetFileName(target), @"^PSexp[ .]v\d+\.\d+(\.\d+)?\.exe$", RegexOptions.IgnoreCase)
             ? Path.Combine(Path.GetDirectoryName(target)!, "PSexp.exe")

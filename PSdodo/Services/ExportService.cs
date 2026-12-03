@@ -35,12 +35,10 @@ public sealed class ExportService : IExportService
         try
         {
             var temporarySettings = CloneWithExportPath(s, tempDirectory);
-            var result = await ExecuteUxpScriptAsync(
-                ScriptNames.ExportQuick,
-                BuildCommonArgs(temporarySettings),
-                temporarySettings,
-                onProgress: null,
-                ct);
+            var args = BuildCommonArgs(temporarySettings);
+            var result = await ShouldUseComFallbackAsync(ct)
+                ? await ExecuteComExportScriptAsync(ScriptNames.ExportQuick, args, temporarySettings, onProgress: null, ct)
+                : await ExecuteUxpScriptAsync(ScriptNames.ExportQuick, args, temporarySettings, onProgress: null, ct);
             var scriptAndReceiptMs = timer.ElapsedMilliseconds;
             var merged = MergeQuickExportOutputs(result, finalDirectory, s.ImageName, s.AutoRename, onProgress);
             _logger.Info($"[quick-export] 分段耗时 scriptAndReceiptMs={scriptAndReceiptMs} mergeMs={timer.ElapsedMilliseconds - scriptAndReceiptMs} totalMs={timer.ElapsedMilliseconds} success={merged.Success}");
@@ -80,12 +78,10 @@ public sealed class ExportService : IExportService
         try
         {
             var temporarySettings = CloneWithExportPath(settings, tempDirectory);
-            var result = await ExecuteUxpScriptAsync(
-                scriptName,
-                BuildCommonArgs(temporarySettings),
-                temporarySettings,
-                onProgress,
-                ct);
+            var args = BuildCommonArgs(temporarySettings);
+            var result = await ShouldUseComFallbackAsync(ct)
+                ? await ExecuteComExportScriptAsync(scriptName, args, temporarySettings, onProgress, ct)
+                : await ExecuteUxpScriptAsync(scriptName, args, temporarySettings, onProgress, ct);
             var merged = MergeArtboardOutputs(result, finalDirectory, settings.AutoRename, settings.FilePrefix);
             delivered = merged.Success;
             return merged;
@@ -258,6 +254,11 @@ public sealed class ExportService : IExportService
         args["SLICE_MODE"] = sliceMode ? "true" : "false";
         args["RECURSIVE"] = s.LayerExportRecursive ? "true" : "false";
         args["SELECTED_ONLY"] = (s.LayerExportRecursive ? s.LayerExportSelectedOnly : s.LayerTopLevelSelectedOnly) ? "true" : "false";
+        if (await ShouldUseComFallbackAsync(ct))
+        {
+            args["SHOW_HINT"] = s.LayerExportShowHint ? "true" : "false";
+            return await ExecuteComExportScriptAsync(sliceMode ? "export/slices" : ScriptNames.ExportLayers, args, s, onProgress, ct);
+        }
         return await ExecuteReceiptTaskAsync(ScriptLibrary.GetScript(sliceMode ? ScriptNames.ExportSlices : ScriptNames.ExportLayerBatch), args, s, onProgress, ct);
     }
 
@@ -546,6 +547,153 @@ public sealed class ExportService : IExportService
     /// <summary>
     /// 执行 UXP 脚本：注入参数 -> 写临时 .psjs -> 触发文件关联 -> 等待脚本明确完成回执（带实时进度回调）
     /// </summary>
+    internal static bool IsLegacyPhotoshopVersion(string? versionText)
+    {
+        if (string.IsNullOrWhiteSpace(versionText)) return false;
+        var parts = versionText.Trim().Split('.');
+        if (parts.Length < 2 || !int.TryParse(parts[0], out var major) || !int.TryParse(parts[1], out var minor))
+            return false;
+        return major < 23 || (major == 23 && minor < 5);
+    }
+
+    private async Task<bool> ShouldUseComFallbackAsync(CancellationToken ct)
+    {
+        if (_comBridge is null) return false;
+        try
+        {
+            var probe = await _comBridge.ExecuteAsync("__psx_result = String(app.version);", null, ct);
+            if (!probe.Success) return false;
+            var legacy = IsLegacyPhotoshopVersion(probe.ReturnValue);
+            if (legacy)
+                _logger.Info($"检测到旧版 Photoshop ({probe.ReturnValue})，自动启用 COM ExtendScript 兼容导出（不影响 23.5+ UXP 流程）");
+            return legacy;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task<PsBridgeResult> ExecuteComExportScriptAsync(
+        string scriptName,
+        Dictionary<string, string> args,
+        ExportSettings s,
+        ExportProgressHandler? onProgress,
+        CancellationToken ct)
+    {
+        if (_comBridge is null)
+            return PsBridgeResult.Failed(new InvalidOperationException("COM 桥接不可用，无法执行旧版 Photoshop 兼容导出"));
+
+        Directory.CreateDirectory(s.ExportPath);
+        var extension = s.Format.ToExtension();
+        var waitForBackground = scriptName is ScriptNames.ExportAllArtboards or ScriptNames.ExportSelectedArtboards;
+        var backgroundSnapshot = waitForBackground
+            ? ExportFileWatcher.CaptureSnapshot(s.ExportPath, extension)
+            : null;
+        var existingFiles = waitForBackground
+            ? null
+            : Directory.EnumerateFiles(s.ExportPath, "*." + extension)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var script = ScriptParameterInjector.Inject(ScriptLibrary.GetExtendScript(scriptName), args);
+        var comResult = await _comBridge.ExecuteAsync(script, null, ct);
+        if (!comResult.Success) return comResult;
+
+        var isBackgroundExport = false;
+        int? expectedFileCount = s.ExpectedFileCount is > 0 ? s.ExpectedFileCount : null;
+        List<string>? reportedFiles = null;
+
+        if (!string.IsNullOrWhiteSpace(comResult.ReturnValue))
+        {
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(comResult.ReturnValue);
+                var root = doc.RootElement;
+                if (root.TryGetProperty("success", out var okEl) && !okEl.GetBoolean())
+                {
+                    var err = root.TryGetProperty("error", out var errEl) ? errEl.GetString() : "Photoshop 脚本导出失败";
+                    return PsBridgeResult.Failed(new InvalidOperationException(err ?? "Photoshop 脚本导出失败"));
+                }
+                if (root.TryGetProperty("backgroundExport", out var bgEl) && bgEl.ValueKind == System.Text.Json.JsonValueKind.True)
+                    isBackgroundExport = true;
+                if (root.TryGetProperty("expectedFileCount", out var expEl) && expEl.TryGetInt32(out var expVal) && expVal > 0)
+                    expectedFileCount = expVal;
+                if (root.TryGetProperty("files", out var filesEl) && filesEl.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    reportedFiles = [];
+                    foreach (var item in filesEl.EnumerateArray())
+                    {
+                        var fileName = item.GetString();
+                        if (string.IsNullOrWhiteSpace(fileName)) continue;
+                        var fullPath = Path.IsPathRooted(fileName) ? fileName : Path.Combine(s.ExportPath, fileName);
+                        if (File.Exists(fullPath)) reportedFiles.Add(fullPath);
+                    }
+                }
+            }
+            catch (System.Text.Json.JsonException)
+            {
+                // 非 JSON 返回值时按文件系统结果判定
+            }
+        }
+
+        if (isBackgroundExport && backgroundSnapshot is not null)
+        {
+            var watched = await ExportFileWatcher.WaitForChangesAsync(
+                s.ExportPath,
+                extension,
+                backgroundSnapshot,
+                expectedFileCount: expectedFileCount,
+                onProgress: (name, count) => onProgress?.Invoke(name, count),
+                ct: ct,
+                requireCompletedImages: true);
+
+            if (watched.Files.Count == 0 || (watched.TimedOut && expectedFileCount is > 0 && watched.Files.Count < expectedFileCount.Value))
+            {
+                var expectedDesc = expectedFileCount is > 0 ? expectedFileCount.Value.ToString() : "至少 1";
+                return new PsBridgeResult
+                {
+                    Success = false,
+                    ReturnValue = comResult.ReturnValue,
+                    ExportedCount = watched.Files.Count,
+                    OutputFiles = watched.Files,
+                    Error = new TimeoutException($"等待 Photoshop 后台图片写入超时：预期 {expectedDesc} 张，已确认 {watched.Files.Count} 张"),
+                    Logs = comResult.Logs
+                };
+            }
+
+            return new PsBridgeResult
+            {
+                Success = true,
+                ReturnValue = comResult.ReturnValue,
+                ExportedCount = watched.Files.Count,
+                OutputFiles = watched.Files,
+                Logs = comResult.Logs
+            };
+        }
+
+        var outputFiles = reportedFiles is { Count: > 0 }
+            ? reportedFiles
+            : Directory.EnumerateFiles(s.ExportPath, "*." + extension)
+                .Where(path => existingFiles is null || !existingFiles.Contains(path))
+                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+        if (outputFiles.Count == 0)
+            return PsBridgeResult.Failed(new IOException("Photoshop 未生成目标图片"));
+
+        for (var i = 0; i < outputFiles.Count; i++)
+            onProgress?.Invoke(Path.GetFileName(outputFiles[i]), i + 1);
+
+        return new PsBridgeResult
+        {
+            Success = true,
+            ReturnValue = comResult.ReturnValue,
+            ExportedCount = outputFiles.Count,
+            OutputFiles = outputFiles,
+            Logs = comResult.Logs
+        };
+    }
+
     private Task<PsBridgeResult> ExecuteUxpScriptAsync(
         string scriptName, IReadOnlyDictionary<string, string> args, ExportSettings s,
         ExportProgressHandler? onProgress, CancellationToken ct)

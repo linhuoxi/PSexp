@@ -20,7 +20,8 @@ public partial class MainWindow
     {
         // Photoshop 执行派给它的脚本时会自己抢前台，这不是用户的切换动作；能当场拿回来就不算一次真正的失焦。
         var reclaimed = ScriptFocusGuard.ReclaimActive("deactivated");
-        _exportEnterHeld = false;
+        _exportShortcutHeldKey = null;
+        StopExportShortcutCapture();
         // 拿回焦点不重置激活代次，否则"拿回来→再探一次文档→再被抢"会来回拉。
         if (!reclaimed) _hasProbedCurrentActivation = false;
         EndInputEditing();

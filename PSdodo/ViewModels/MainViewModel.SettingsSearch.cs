@@ -17,6 +17,7 @@ public partial class MainViewModel
         new("Delay", "窗口 贴边收纳 收回等待 延时 延迟 快速 标准 从容 250 420 800 毫秒 delay"),
         new("Hotkey", "窗口 唤起 热键 快捷键 全局 组合键 前台 弹出 面板 按键  summon hotkey shortcut key"),
         new("HotkeyProgram", "窗口 唤起 热键 快捷键 快捷键绑定程序 绑定程序 Photoshop PS 应用 全局 未绑定 hotkey binding program"),
+        new("ExportShortcut", "导出快捷键 导出 按键 快捷键 组合键 单键 双键 三键 回车 Enter shortcut hotkey export"),
         new("Pointer", "窗口 唤起 跟随 鼠标 光标 自动 鼠标中心 居中 旁边 出现 位置 移动 pointer mouse cursor follow center"),
         new("ReturnAnimation", "窗口 动画跟随 动画 跟随 鼠标 贴边 失焦 回收 返回 收纳 animation return"),
         new("Startup", "开机 静默 启动 登录 自启 后台 托盘 startup login"),
@@ -59,6 +60,7 @@ public partial class MainViewModel
     public bool ShowNoticeLine => ShowNoticeSetting && (ShowNoticeDurationSetting || ShowNoticeTargetSetting);
     public bool ShowNoticeDurationLine => ShowNoticeDurationSetting && ShowNoticeTargetSetting;
     public bool ShowSyncSetting => _matchingSettings.Contains("Sync");
+    public bool ShowExportShortcutCard => _matchingSettings.Contains("ExportShortcut");
     public bool ShowDataSetting => _matchingSettings.Contains("Data");
     public bool ShowLogSetting => _matchingSettings.Contains("Log");
     public bool ShowCheckSetting => _matchingSettings.Contains("Check");
@@ -100,7 +102,7 @@ public partial class MainViewModel
             nameof(ShowThemeSetting), nameof(ShowHighlightSetting), nameof(ShowThemeHighlightLine),
             nameof(ShowTraySetting), nameof(ShowEdgeSetting), nameof(ShowDelaySetting), nameof(ShowHotkeySetting), nameof(ShowHotkeyProgramSetting),
             nameof(ShowPointerSetting), nameof(ShowReturnAnimationSetting), nameof(ShowStartupSetting),
-            nameof(ShowSyncSetting), nameof(ShowAutomationCard), nameof(ShowTempDestinationCard),
+            nameof(ShowSyncSetting), nameof(ShowExportShortcutCard), nameof(ShowAutomationCard), nameof(ShowTempDestinationCard),
             nameof(ShowNoticeSetting), nameof(ShowNoticeDurationSetting), nameof(ShowNoticeTargetSetting),
             nameof(ShowNoticeCard), nameof(ShowNoticeLine), nameof(ShowNoticeDurationLine),
             nameof(ShowDataSetting), nameof(ShowLogSetting), nameof(ShowCheckSetting), nameof(ShowDownloadSetting), nameof(ShowVersionCard),

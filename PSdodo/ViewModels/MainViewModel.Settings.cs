@@ -132,6 +132,31 @@ public partial class MainViewModel
     public bool HasSummonHotkeyProgram => SummonHotkeyProgram.Length > 0;
     [RelayCommand] private void ClearSummonHotkeyProgram() => SummonHotkeyProgram = "";
 
+    // ---------- 窗口内导出快捷键（与回车键共存，默认为空） ----------
+    [ObservableProperty] private string _exportShortcut = "";
+    [ObservableProperty] private bool _isExportShortcutCapturing;
+
+    public string ExportShortcutDisplay => IsExportShortcutCapturing ? "按键…"
+        : ExportShortcut.Length == 0 ? "未设置" : ExportShortcut;
+    public bool HasExportShortcut => ExportShortcut.Length > 0;
+
+    partial void OnExportShortcutChanged(string value)
+    {
+        OnPropertyChanged(nameof(ExportShortcutDisplay));
+        OnPropertyChanged(nameof(HasExportShortcut));
+        SaveBehaviorSettings();
+    }
+
+    partial void OnIsExportShortcutCapturingChanged(bool value) => OnPropertyChanged(nameof(ExportShortcutDisplay));
+
+    [RelayCommand]
+    private void ClearExportShortcut()
+    {
+        IsExportShortcutCapturing = false;
+        if (ExportShortcut.Length > 0) ExportShortcut = "";
+        SettingsStatusText = "导出快捷键已清空（仍可使用回车键导出）";
+    }
+
 
     partial void OnSummonPointerModeChanged(PointerSummonMode value)
     {

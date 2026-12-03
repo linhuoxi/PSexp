@@ -210,6 +210,7 @@ public partial class MainWindow : Window
             handledEventsToo: true);
         // 抓取热键要先于下面的 Esc 阶梯与导出快捷键，否则组合键会被既有动作吃掉。
         AddHandler(KeyDownEvent, OnSummonHotkeyCaptureKeyDown, RoutingStrategies.Tunnel, handledEventsToo: true);
+        AddHandler(KeyDownEvent, OnExportShortcutCaptureKeyDown, RoutingStrategies.Tunnel, handledEventsToo: true);
         HighlightPalette.AddHandler(KeyDownEvent, OnHighlightPaletteKeyDown, RoutingStrategies.Tunnel);
         AddHandler(KeyDownEvent, (_, args) =>
         {
@@ -230,7 +231,7 @@ public partial class MainWindow : Window
         AddHandler(KeyDownEvent, OnExportShortcutKeyDown, RoutingStrategies.Tunnel);
         AddHandler(KeyUpEvent, (_, args) =>
         {
-            if (args.Key == Key.Enter) _exportEnterHeld = false;
+            ClearExportShortcutHeldKey(args.Key);
         }, RoutingStrategies.Tunnel, handledEventsToo: true);
         SetWindowCornerRound();
     }

@@ -88,6 +88,7 @@ public partial class MainViewModel : ViewModelBase
         DockRetractDelayMs = s.DockRetractDelayMs is 250 or 420 or 800 ? s.DockRetractDelayMs : 420;
         _summonHotkey = Services.SummonHotkey.Normalize(s.SummonHotkey, AppSettings.DefaultSummonHotkey);
         _summonHotkeyProgram = s.SummonHotkeyProgram ?? AppSettings.DefaultSummonHotkeyProgram;
+        _exportShortcut = Services.ExportShortcut.Normalize(s.ExportShortcut);
         _summonPointerMode = s.SummonPointerMode;
         _summonReturnAnimation = s.SummonReturnAnimation;
         RefreshSettingsSearch();
@@ -824,6 +825,7 @@ public partial class MainViewModel : ViewModelBase
             DockRetractDelayMs = DockRetractDelayMs,
             SummonHotkey = SummonHotkey,
             SummonHotkeyProgram = SummonHotkeyProgram,
+            ExportShortcut = ExportShortcut,
             SummonAtPointer = FollowsPointerOnSummon,
             SummonPointerMode = SummonPointerMode,
             SummonReturnAnimation = SummonReturnAnimation,

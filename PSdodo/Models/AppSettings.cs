@@ -90,6 +90,8 @@ public sealed class AppSettings
     public string SummonHotkey { get; set; } = DefaultSummonHotkey;
     /// <summary>Photoshop.exe 表示任意安装位置的 Photoshop，空字符串表示全局，其他值为 EXE 路径。</summary>
     public string SummonHotkeyProgram { get; set; } = DefaultSummonHotkeyProgram;
+    /// <summary>窗口内自定义导出快捷键（与回车键共存）；默认为空表示不设置。</summary>
+    public string ExportShortcut { get; set; } = string.Empty;
 
     /// <summary>旧版的跟随鼠标开关，供旧配置迁移与回退版本使用。</summary>
     public bool SummonAtPointer { get; set; }
