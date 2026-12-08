@@ -1561,6 +1561,38 @@ try
         True(!ExportShortcut.TryFormat(Avalonia.Input.Key.LeftCtrl, Avalonia.Input.KeyModifiers.Control, out _));
         Equal("", ExportShortcut.Normalize("Ctrl+Alt+Shift+E"));
     });
+
+    Run("UXP dispatch targets running Photoshop executable before file association", () =>
+    {
+        var dummyExe = Path.Combine(tempRoot, "Photoshop.exe");
+        File.WriteAllText(dummyExe, "");
+        var scriptPath = Path.Combine(tempRoot, "demo.psjs");
+
+        var direct = UxpScriptBridge.ResolveWindowsDispatchTarget(scriptPath, dummyExe);
+        Equal(dummyExe, direct.File);
+        Equal($"\"{scriptPath}\"", direct.Parameters);
+
+        var missing = UxpScriptBridge.ResolveWindowsDispatchTarget(scriptPath, Path.Combine(tempRoot, "missing.exe"));
+        Equal(scriptPath, missing.File);
+        Equal<string?>(null, missing.Parameters);
+
+        var none = UxpScriptBridge.ResolveWindowsDispatchTarget(scriptPath, null);
+        Equal(scriptPath, none.File);
+        Equal<string?>(null, none.Parameters);
+    });
+
+    Run("Photoshop COM ProgId filter includes Beta and versioned registrations", () =>
+    {
+        True(RunningPhotoshopConnection.IsPhotoshopApplicationProgId("Photoshop.Application"));
+        True(RunningPhotoshopConnection.IsPhotoshopApplicationProgId("Photoshop.Application.200"));
+        True(RunningPhotoshopConnection.IsPhotoshopApplicationProgId("Photoshop.Application.210.1"));
+        True(RunningPhotoshopConnection.IsPhotoshopApplicationProgId("Photoshop.Application.BETA"));
+        True(RunningPhotoshopConnection.IsPhotoshopApplicationProgId("Photoshop.Application.BETA.1"));
+        True(!RunningPhotoshopConnection.IsPhotoshopApplicationProgId("Photoshop.Application."));
+        True(!RunningPhotoshopConnection.IsPhotoshopApplicationProgId("Photoshop.Application.foo"));
+        True(!RunningPhotoshopConnection.IsPhotoshopApplicationProgId("Photoshop.Application.BETA.foo"));
+        True(!RunningPhotoshopConnection.IsPhotoshopApplicationProgId("Other.Application"));
+    });
 }
 finally
 {
